@@ -8,7 +8,8 @@ sessions. You drive it from Foundry chat; answers are whispered to the GM.
 Two LLM backends, switchable per request from the UI:
 
 - **Claude** — a warm Claude Code session hosts the bridge over the channel mechanism.
-- **ChatGPT (codex)** — the bridge spawns `codex` itself (no warm session needed).
+- **ChatGPT (codex)** — the bridge keeps one warm `codex app-server` process and runs
+  every request as a turn on one thread (about 1.5–2 s per NPC line after the first).
 
 ## How it works
 
@@ -16,7 +17,7 @@ Two LLM backends, switchable per request from the UI:
 Foundry chat  (dialog macro)
       │ fetch
       ▼
-HTTP :8799  POST /assist {prompt, npc?, scene?, sceneNotes?, engine?, directives?}
+HTTP :8799  POST /assist {prompt, npc?, scene?, sceneNotes?, engine?, directives?, stream?, image?}
       │
    gm-bridge
       │  1. matchDossier(npc)  — NPC biographies from Foundry (REST relay)
@@ -27,6 +28,7 @@ HTTP :8799  POST /assist {prompt, npc?, scene?, sceneNotes?, engine?, directives
 LLM answers in NPC voice → reply(req_id, text)
       ▼
 bridge matches req_id → HTTP response → whisper to the GM in Foundry
+      (stream:true → Server-Sent Events: meta, delta per token chunk, done / error)
       └─ async: remember(exchange) → memory
 ```
 
@@ -156,9 +158,48 @@ Embeddings run locally and offline via `@xenova/transformers`
   cosmetic: the bridge only uses the channel message-injection protocol, not a full
   channel package. It does not affect operation.
 
+## Live Transcript bridge (speech-to-text)
+
+A separate, small service for the [Live Transcript](https://github.com/kreodont/live-transcript)
+Foundry module: it receives the GM's microphone audio from the browser and returns
+caption lines, using OpenAI's speech-to-text models (`gpt-live-transcribe` for streaming,
+`gpt-transcribe` for segments). It does not need the GM assistant above and can run on
+its own.
+
+```bash
+# .env: OPENAI_API_KEY=sk-...   (see .env.example for the LT_* options)
+npm run transcribe              # listens on http://127.0.0.1:8798
+```
+
+In Foundry (module settings of Live Transcript): `Service URL` = `http://127.0.0.1:8798`
+and one of the two engines below. The module's `Phrase hints` (campaign names and
+terms, comma-separated) are passed to the model as prompt and keywords, and the
+selected `Language` as a language hint.
+
+- `Engine` = `Local Service (streaming)` — recommended. The microphone is streamed
+  continuously; the bridge relays it to an OpenAI Realtime transcription session
+  (`gpt-live-transcribe`), words appear while you speak and a final line is produced at
+  each pause. The model does not detect phrase ends itself, so the bridge commits the
+  audio on pauses it measures in the stream (`LT_VAD_*` in `.env.example`). The streaming
+  model often gets the first words of a phrase wrong, so by default each committed phrase
+  is re-transcribed with `gpt-transcribe` and the line is replaced a second or two later
+  (`LT_REFINE`); a standing context sentence is also sent with every session
+  (`LT_CONTEXT`).
+- `Engine` = `Local Service`, `Service engine` = `openai` — segment mode. Each audio
+  segment (3 s by default, see the module's `Segment length`) is sent to
+  `POST /v1/audio/transcriptions` (`gpt-transcribe`) as soon as it is recorded; results
+  are delivered in recording order. Captions lag by a
+  few seconds and words can be cut at segment boundaries.
+
+Log: `~/.claude/live-transcript-bridge.log`. Health: `curl localhost:8798/health`.
+
 ## License
 
 MIT.
+
+## Map image input
+
+`POST /assist` accepts an optional `image`: a JPEG or PNG base64 data URL (at most 2 MiB). The codex chat backend sends it as image input on the warm thread, including streamed requests. Claude channel and `/do` requests reject images explicitly. The health response advertises `capabilities.imageInput: true`; clients should check this before sending images to avoid silent text-only fallback on older bridges. Request bodies are limited to 3 MiB. Image bytes are not written to the bridge memory database; Codex may retain them in its thread history.
 
 
 ### Codex CLI startup compatibility

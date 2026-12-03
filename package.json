@@ -5,7 +5,8 @@
   "description": "Warm game-master assistant for Foundry VTT: a Claude Code channel bridge (or codex backend) + HTTP :8799 + local RAG memory.",
   "license": "MIT",
   "scripts": {
-    "start": "node src/index.js"
+    "start": "node src/index.js",
+    "transcribe": "node src/transcribe-server.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

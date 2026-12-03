@@ -29,13 +29,13 @@ import { recall, remember, formatRecall, warmup } from "./memory.js";
 import { askCodex, initCodex, codexAction } from "./codex-backend.js";
 
 // LLM backend: 'claude-channel' (the bridge lives inside a warm claude session,
-// default) or 'codex-mcp' (standalone bridge that spawns codex mcp-server itself).
+// default) or 'codex-mcp' (standalone bridge that runs `codex exec` itself).
 // RAG memory is shared by both — switching backend keeps NPC memory.
 const BACKEND = process.env.GM_BACKEND || "claude-channel";
 // Default engine when a request doesn't pick one. A request may choose per-request
 // via the `engine` field: "claude" (warm claude session) | "codex" (gpt-5.5).
 // The claude engine only works when the bridge is a child of a claude session (it
-// needs the channel); codex is available in any mode (lazy mcp-server / codex exec).
+// needs the channel); codex is available in any mode (codex exec per request).
 const DEFAULT_ENGINE = BACKEND === "codex-mcp" ? "codex" : "claude";
 let channelConnected = false; // channel to the claude session is up (needed for engine=claude)
 function resolveEngine(v) {
@@ -359,14 +359,29 @@ const httpServer = http.createServer(async (req, res) => {
       { id: "codex", label: "ChatGPT (GPT-5.5)", available: true },
     ];
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, service: SERVER_NAME, dossiers, defaultEngine: DEFAULT_ENGINE, engines }));
+    res.end(JSON.stringify({ ok: true, service: SERVER_NAME, dossiers, defaultEngine: DEFAULT_ENGINE, engines, capabilities: { imageInput: true } }));
     return;
   }
 
   if (req.method === "POST") {
     let body = "";
-    req.on("data", (c) => (body += c));
+    let bodyBytes = 0;
+    let tooLarge = false;
+    req.on("data", (c) => {
+      bodyBytes += c.length;
+      if (bodyBytes > 3 * 1024 * 1024) {
+        if (!tooLarge) {
+          tooLarge = true;
+          body = "";
+          res.writeHead(413, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "request exceeds 3 MiB" }));
+        }
+        return;
+      }
+      body += c;
+    });
     req.on("end", async () => {
+      if (tooLarge) return;
       let p;
       try { p = JSON.parse(body || "{}"); } catch { p = {}; }
       const prompt = (p.prompt || "").trim();
@@ -375,6 +390,18 @@ const httpServer = http.createServer(async (req, res) => {
       const sceneNotes = (p.sceneNotes || "").trim();
       const directives = (p.directives || "").trim();
       const engine = resolveEngine(p.engine);
+      const image = p.image;
+      if (image !== undefined && (typeof image !== "string" || image.length > 2 * 1024 * 1024
+        || !/^data:image\/(jpeg|png);base64,[A-Za-z0-9+/]+={0,2}$/.test(image))) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "image must be a JPEG or PNG base64 data URL under 2 MiB" }));
+        return;
+      }
+      if (image && (engine !== "codex" || /^\/do\s+/i.test(prompt))) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "map images require the codex chat backend" }));
+        return;
+      }
       if (!prompt) {
         res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: false, error: "empty prompt" }));
@@ -420,10 +447,25 @@ const httpServer = http.createServer(async (req, res) => {
         }
 
         const { content, resolvedNpc } = await assemble(prompt, npc, scene, directives, sceneNotes);
+
+        // Streaming reply (stream:true): Server-Sent Events instead of one JSON body —
+        // `meta` first, then a `delta` per token chunk (codex only), then `done` with the
+        // full text, or `error`. The client shows the line growing in chat.
+        const streaming = Boolean(p.stream);
+        let streamed = 0;
+        const sse = (event, data) => { if (streaming) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
+        if (streaming) {
+          res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no" });
+          sse("meta", { ok: true, npc: resolvedNpc, engine });
+        }
+
         let text;
         if (engine === "codex") {
           // Direct codex call; the evening's warm thread holds short-term context.
-          const r = await askCodex({ prompt: content, systemPrompt: SYSTEM_PROMPT, threadId: codexThread });
+          const r = await askCodex({
+            prompt: content, systemPrompt: SYSTEM_PROMPT, threadId: codexThread, image,
+            onDelta: (delta) => { if (delta) { streamed += delta.length; sse("delta", { text: delta }); } },
+          });
           text = r.content;
           codexThread = r.threadId;
         } else {
@@ -441,9 +483,14 @@ const httpServer = http.createServer(async (req, res) => {
           });
         }
 
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: true, text, npc: resolvedNpc, engine }));
-        log(`assist req=${reqId} engine=${engine} npc=${resolvedNpc || "-"} -> ${text.length} chars`);
+        if (streaming) {
+          sse("done", { ok: true, text, npc: resolvedNpc, engine });
+          res.end();
+        } else {
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: true, text, npc: resolvedNpc, engine }));
+        }
+        log(`assist req=${reqId} engine=${engine} npc=${resolvedNpc || "-"} -> ${text.length} chars${streaming ? ` (streamed ${streamed})` : ""}`);
 
         // Asynchronously save the exchange to long-term memory.
         remember({
@@ -456,8 +503,13 @@ const httpServer = http.createServer(async (req, res) => {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         log(`assist req=${reqId} error: ${msg}`);
-        res.writeHead(504, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: false, error: msg }));
+        if (res.headersSent) {
+          res.write(`event: error\ndata: ${JSON.stringify({ ok: false, error: msg })}\n\n`);
+          res.end();
+        } else {
+          res.writeHead(504, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: msg }));
+        }
       }
     });
     return;

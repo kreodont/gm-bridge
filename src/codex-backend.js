@@ -189,7 +189,7 @@ class CodexAppServer {
   }
 
   // One turn: resolves with the agent's final message when turn/completed arrives.
-  turn(threadId, text, { onDelta } = {}) {
+  turn(threadId, text, { onDelta, image } = {}) {
     return new Promise((resolve, reject) => {
       let acc = "", final = "";
       const timer = setTimeout(() => { this.listeners.delete(l); reject(new Error(`codex turn timed out after ${CODEX_TIMEOUT}ms`)); }, CODEX_TIMEOUT);
@@ -209,7 +209,7 @@ class CodexAppServer {
       this.listeners.add(l);
       this.request("turn/start", {
         threadId,
-        input: [{ type: "text", text }],
+        input: [{ type: "text", text }, ...(image ? [{ type: "image", url: image }] : [])],
         effort: CODEX_EFFORT,
         ...(CODEX_SERVICE_TIER ? { serviceTier: CODEX_SERVICE_TIER } : {}),
       }).catch((e) => { clearTimeout(timer); this.listeners.delete(l); reject(e); });
@@ -227,11 +227,11 @@ export function initCodex(log) {
 
 // One request to codex on the warm thread. threadId is kept for API compatibility
 // with index.js; the thread lives inside the app-server client.
-export async function askCodex({ prompt, systemPrompt, threadId, onDelta }) {
+export async function askCodex({ prompt, systemPrompt, threadId, onDelta, image }) {
   const s = await initCodex();
   let tid = threadId && threadId === s.threadId ? threadId : await s.ensureThread(systemPrompt);
   try {
-    const content = await s.turn(tid, prompt, { onDelta });
+    const content = await s.turn(tid, prompt, { onDelta, image });
     return { content, threadId: tid };
   } catch (e) {
     // thread lost (server restarted, thread expired): one retry on a fresh thread
@@ -239,7 +239,7 @@ export async function askCodex({ prompt, systemPrompt, threadId, onDelta }) {
     const s2 = await initCodex();
     s2.threadId = null;
     tid = await s2.ensureThread(systemPrompt);
-    const content = await s2.turn(tid, prompt, { onDelta });
+    const content = await s2.turn(tid, prompt, { onDelta, image });
     return { content, threadId: tid };
   }
 }

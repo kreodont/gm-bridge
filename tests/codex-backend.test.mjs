@@ -51,3 +51,10 @@ test('Windows npm shim runs through Node with spaced paths intact',async()=>{
   assert.equal(h.calls[0][1][1],'app-server');
   assert.equal(h.calls[0][2].shell,undefined);
 });
+test('map image is forwarded on the same turn as its text',async()=>{
+  const h=harness();
+  await vm.runInContext('askCodex({prompt:"Describe the marked chair",image:"data:image/png;base64,AAAA"})',h.c);
+  const turn=h.messages.find(m=>m.method==='turn/start');
+  assert.equal(turn.params.input[0].text,'Describe the marked chair');
+  assert.deepEqual(turn.params.input[1],{type:'image',url:'data:image/png;base64,AAAA'});
+});

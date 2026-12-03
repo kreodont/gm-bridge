@@ -46,12 +46,16 @@ export async function relayExec(script, timeoutMs = 20000) {
 }
 
 let _dossiers = null; // name -> biography (plain text)
+let _dossiersRetryAt = 0; // after a failed load (Foundry offline), retry no sooner than this
+const DOSSIER_RETRY_MS = 30000;
 
 // Pull NPC-actor biographies once (these hold the full dossiers with speech samples).
+// A failed load is not cached: the bridge usually starts before Foundry, so the next
+// request after the world comes online retries (at most every DOSSIER_RETRY_MS).
 export async function fetchDossiers() {
   if (_dossiers) return _dossiers;
-  _dossiers = {};
-  if (!RELAY_KEY) return _dossiers;
+  if (!RELAY_KEY) return (_dossiers = {});
+  if (Date.now() < _dossiersRetryAt) return {};
   try {
     const script =
       "const out={}; for (const a of game.actors){ if(a.type!=='npc') continue; " +
@@ -61,11 +65,13 @@ export async function fetchDossiers() {
     if (r && typeof r === "object") {
       _dossiers = r;
       console.error(`[world] dossiers loaded: ${Object.keys(_dossiers).length} NPC`);
+      return _dossiers;
     }
   } catch (e) {
     console.error("[world] could not load dossiers (Foundry offline?):", String(e).slice(0, 120));
   }
-  return _dossiers;
+  _dossiersRetryAt = Date.now() + DOSSIER_RETRY_MS;
+  return {};
 }
 
 const norm = (s) => (s || "").toLowerCase().replace(/[^a-zа-яё0-9]+/g, "");
