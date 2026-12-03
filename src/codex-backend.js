@@ -1,15 +1,32 @@
-// "codex-mcp" backend: the bridge spawns `codex mcp-server` (stdio) as a child
-// process and calls it as the LLM. The evening's warm context is kept via threadId
-// (codex-reply continues the conversation). Long-term memory lives in the bridge's
-// RAG store (memory.js), not here — so the backend stays swappable (codex / claude /
-// api) without losing NPC memory.
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { spawn } from "node:child_process";
+// "codex-mcp" backend: the bridge keeps one warm `codex app-server` process (JSON-RPC
+// over stdio) and runs every GM request as a turn on one thread, so the evening's
+// context stays in codex and a request costs only the model time. Long-term memory
+// lives in the bridge's RAG store (memory.js), not here — so the backend stays
+// swappable (codex / claude / api) without losing NPC memory. /do actions still run
+// as a separate `codex exec` with the foundry tools.
+//
+// History: up to codex-cli 0.16x the bridge talked to `codex mcp-server`; that
+// subcommand was removed from the CLI, and a `codex exec` per request cost ~5 s of
+// process startup on top of the model.
+import { spawn, execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { existsSync, mkdirSync, writeFileSync, copyFileSync } from "node:fs";
+
+// Node cannot spawn npm's Windows .cmd shim directly without a shell.
+// Resolve its JavaScript entry point and run it with this Node executable.
+function spawnCodex(args, options) {
+  if (process.platform !== "win32") return spawn("codex", args, options);
+  const candidates = execFileSync("where.exe", ["codex"], { encoding: "utf8", windowsHide: true })
+    .trim().split(/\r?\n/);
+  for (const candidate of candidates) {
+    if (/\.exe$/i.test(candidate)) return spawn(candidate, args, options);
+    const entry = join(dirname(candidate), "node_modules", "@openai", "codex", "bin", "codex.js");
+    if (existsSync(entry)) return spawn(process.execPath, [entry, ...args], options);
+  }
+  throw new Error("Cannot locate the Codex executable. Install the Codex CLI with npm and restart the bridge.");
+}
 
 // Isolated CODEX_HOME: only the foundry MCP server, none of the unrelated servers
 // from the global ~/.codex/config.toml. Otherwise codex spins them up on every run
@@ -72,54 +89,159 @@ const CAMPAIGN = process.env.GM_CAMPAIGN || "a tabletop RPG campaign (D&D 5e)";
 // and the GM can retry. Generous by default — codex with tools can be slow.
 const CODEX_TIMEOUT = Number(process.env.GM_CODEX_TIMEOUT_MS || 300000);
 
-let client = null;
-let connecting = null;
+// --- warm codex: one `codex app-server` process (JSON-RPC over stdio) for the whole
+// evening, one thread per bridge run. A turn on the warm thread costs only the model
+// time (~2 s for a short line) instead of ~6 s for a fresh `codex exec` process.
+const CODEX_MODEL = process.env.GM_CODEX_MODEL || ""; // "" = codex-home/config.toml default
+const CODEX_EFFORT = process.env.GM_CODEX_EFFORT || "low";
+const CODEX_SERVICE_TIER = process.env.GM_CODEX_SERVICE_TIER || ""; // e.g. "priority" (fast mode)
 
-export async function initCodex(log) {
-  if (client) return client;
-  if (!connecting) {
-    connecting = (async () => {
-      ensureCodexHome(log);
-      const transport = new StdioClientTransport({ command: "codex", args: ["mcp-server"], env: codexEnv });
-      const c = new Client({ name: "gm-bridge", version: "0.1.0" }, { capabilities: {} });
-      await c.connect(transport);
-      client = c;
-      log && log("codex mcp-server connected (backend=codex-mcp)");
-      return c;
-    })();
+class CodexAppServer {
+  constructor(log) {
+    this.log = log || (() => {});
+    this.proc = null;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.listeners = new Set();
+    this.ready = null;
+    this.threadId = null;
   }
-  return connecting;
+
+  start() {
+    if (this.ready) return this.ready;
+    this.ready = new Promise((resolve, reject) => {
+      ensureCodexHome(this.log);
+      const proc = spawnCodex(["app-server"], { cwd: homedir(), env: codexEnv, stdio: ["pipe", "pipe", "pipe"] });
+      this.proc = proc;
+      let buf = "";
+      proc.stdout.on("data", (d) => {
+        buf += d;
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+          if (line.trim()) this.#onLine(line);
+        }
+      });
+      proc.stderr.on("data", (d) => { const t = String(d).trim(); if (t) this.log(`codex app-server: ${t.slice(0, 200)}`); });
+      proc.on("error", (e) => { this.#dead(e); reject(e); });
+      proc.on("exit", (code, sig) => this.#dead(new Error(`codex app-server exited (${code ?? sig})`)));
+      this.request("initialize", { clientInfo: { name: "gm-bridge", version: "0.1.0" } })
+        .then((r) => { this.#write({ jsonrpc: "2.0", method: "initialized" }); this.log(`codex app-server ready (${r?.userAgent || "codex"})`); resolve(this); })
+        .catch(reject);
+    });
+    return this.ready;
+  }
+
+  #dead(err) {
+    if (!this.proc) return;
+    this.log(`codex app-server gone: ${err.message}`);
+    this.proc = null; this.ready = null; this.threadId = null;
+    for (const { reject } of this.pending.values()) reject(err);
+    this.pending.clear();
+  }
+
+  #onLine(line) {
+    let m;
+    try { m = JSON.parse(line); } catch { return; }
+    if (m.id !== undefined && this.pending.has(m.id)) {
+      const { resolve, reject } = this.pending.get(m.id);
+      this.pending.delete(m.id);
+      if (m.error) reject(new Error(`codex ${m.error.message || JSON.stringify(m.error)}`)); else resolve(m.result);
+      return;
+    }
+    if (m.id !== undefined && m.method) {
+      // server -> client request (approval, elicitation, user input). Nothing here can
+      // answer it interactively; decline so the turn fails fast instead of hanging.
+      this.log(`codex app-server asked ${m.method}; declining`);
+      this.#write({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "not supported by gm-bridge" } });
+      return;
+    }
+    for (const l of this.listeners) l(m);
+  }
+
+  #write(obj) {
+    if (!this.proc) throw new Error("codex app-server not running");
+    this.proc.stdin.write(JSON.stringify(obj) + "\n");
+  }
+
+  request(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = this.nextId++;
+      this.pending.set(id, { resolve, reject });
+      try { this.#write({ jsonrpc: "2.0", id, method, params }); } catch (e) { this.pending.delete(id); reject(e); }
+    });
+  }
+
+  async ensureThread(systemPrompt) {
+    if (this.threadId) return this.threadId;
+    const r = await this.request("thread/start", {
+      cwd: homedir(),
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      ...(systemPrompt ? { baseInstructions: systemPrompt } : {}),
+      ...(CODEX_MODEL ? { model: CODEX_MODEL } : {}),
+      config: { model_reasoning_effort: CODEX_EFFORT },
+    });
+    this.threadId = r?.thread?.id || null;
+    if (!this.threadId) throw new Error("thread/start returned no thread id");
+    this.log(`codex thread ${this.threadId} started (model=${CODEX_MODEL || "config"}, effort=${CODEX_EFFORT}${CODEX_SERVICE_TIER ? `, tier=${CODEX_SERVICE_TIER}` : ""})`);
+    return this.threadId;
+  }
+
+  // One turn: resolves with the agent's final message when turn/completed arrives.
+  turn(threadId, text, { onDelta } = {}) {
+    return new Promise((resolve, reject) => {
+      let acc = "", final = "";
+      const timer = setTimeout(() => { this.listeners.delete(l); reject(new Error(`codex turn timed out after ${CODEX_TIMEOUT}ms`)); }, CODEX_TIMEOUT);
+      const l = (m) => {
+        const p = m.params || {};
+        if (p.threadId && p.threadId !== threadId) return;
+        if (m.method === "item/agentMessage/delta") { acc += p.delta || ""; onDelta?.(p.delta || ""); }
+        else if (m.method === "item/completed" && p.item?.type === "agentMessage") final = p.item.text || final;
+        else if (m.method === "turn/completed") {
+          clearTimeout(timer); this.listeners.delete(l);
+          const t = p.turn || {};
+          const text = (final || acc).trim();
+          if (t.status === "completed" && text) resolve(text);
+          else reject(new Error(`codex turn ${t.status || "?"}: ${t.error?.message || "no reply"}`));
+        }
+      };
+      this.listeners.add(l);
+      this.request("turn/start", {
+        threadId,
+        input: [{ type: "text", text }],
+        effort: CODEX_EFFORT,
+        ...(CODEX_SERVICE_TIER ? { serviceTier: CODEX_SERVICE_TIER } : {}),
+      }).catch((e) => { clearTimeout(timer); this.listeners.delete(l); reject(e); });
+    });
+  }
 }
 
-// One request to codex. If threadId is set we continue the warm conversation
-// (evening memory); otherwise we start a new thread with base-instructions =
-// the system prompt (the world primer).
-export async function askCodex({ prompt, systemPrompt, threadId }) {
-  const c = await initCodex();
-  let res;
-  const opts = { timeout: CODEX_TIMEOUT };
-  if (threadId) {
-    res = await c.callTool({ name: "codex-reply", arguments: { threadId, prompt } }, undefined, opts);
-  } else {
-    res = await c.callTool({
-      name: "codex",
-      arguments: {
-        prompt,
-        "base-instructions": systemPrompt,
-        sandbox: "read-only",
-        "approval-policy": "never",
-        config: { model_reasoning_effort: "low" },
-      },
-    }, undefined, opts);
+let server = null;
+
+// Startup: spawn the warm app-server (lazy restart if it dies).
+export function initCodex(log) {
+  if (!server) server = new CodexAppServer(log);
+  return server.start();
+}
+
+// One request to codex on the warm thread. threadId is kept for API compatibility
+// with index.js; the thread lives inside the app-server client.
+export async function askCodex({ prompt, systemPrompt, threadId, onDelta }) {
+  const s = await initCodex();
+  let tid = threadId && threadId === s.threadId ? threadId : await s.ensureThread(systemPrompt);
+  try {
+    const content = await s.turn(tid, prompt, { onDelta });
+    return { content, threadId: tid };
+  } catch (e) {
+    // thread lost (server restarted, thread expired): one retry on a fresh thread
+    if (!/not running|gone|exited|no thread|not found/i.test(String(e.message))) throw e;
+    const s2 = await initCodex();
+    s2.threadId = null;
+    tid = await s2.ensureThread(systemPrompt);
+    const content = await s2.turn(tid, prompt, { onDelta });
+    return { content, threadId: tid };
   }
-  const sc = res.structuredContent || {};
-  let content = sc.content;
-  let tid = sc.threadId || threadId || null;
-  if (!content && Array.isArray(res.content)) {
-    const t = res.content.find((x) => x.type === "text");
-    content = t ? t.text : "";
-  }
-  return { content: (content || "").trim(), threadId: tid };
 }
 
 // ACTION mode (the /do trigger): a codex agent with foundry_* tools actually
@@ -146,7 +268,7 @@ export function codexAction(request, { scene = "", npc = "" } = {}) {
     ];
     // stdin closed ('ignore'): otherwise codex exec, seeing an open pipe with no EOF,
     // blocks reading stdin and hangs (through the bridge — forever).
-    const p = spawn("codex", args, { cwd: homedir(), env: codexEnv, stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawnCodex(args, { cwd: homedir(), env: codexEnv, stdio: ["ignore", "pipe", "pipe"] });
     let out = "", err = "";
     const killer = setTimeout(() => {
       p.kill("SIGKILL");

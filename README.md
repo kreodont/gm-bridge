@@ -159,3 +159,15 @@ Embeddings run locally and offline via `@xenova/transformers`
 ## License
 
 MIT.
+
+
+### Codex CLI startup compatibility
+
+The Codex backend uses a persistent `codex app-server` process. Older bridge
+versions used `codex mcp-server`, which is unavailable in Codex CLI 0.173.0.
+If startup reports `stdin is not a terminal` followed by MCP `Connection closed`,
+update the bridge and restart it. The backend setting remains `codex-mcp` for
+compatibility with existing launchers.
+
+On Windows, the bridge resolves the npm CLI entry point behind `codex.cmd`
+and runs it with Node, without requiring an interactive terminal.
