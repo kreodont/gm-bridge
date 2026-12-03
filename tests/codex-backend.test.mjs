@@ -58,3 +58,11 @@ test('map image is forwarded on the same turn as its text',async()=>{
   assert.equal(turn.params.input[0].text,'Describe the marked chair');
   assert.deepEqual(turn.params.input[1],{type:'image',url:'data:image/png;base64,AAAA'});
 });
+test('ignored project config is a warning but real Codex errors stay errors',()=>{
+  const h=harness();
+  const benign='2026-12-03T12:30:52Z ERROR codex_app_server: Ignored unsupported project-local config keys in config.toml: notify.';
+  h.c.diagnostic=benign;
+  assert.equal(vm.runInContext('formatCodexDiagnostic(diagnostic)',h.c),benign.replace('ERROR','WARN'));
+  h.c.diagnostic='ERROR codex_app_server: Failed to initialize';
+  assert.equal(vm.runInContext('formatCodexDiagnostic(diagnostic)',h.c),h.c.diagnostic);
+});

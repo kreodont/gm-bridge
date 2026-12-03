@@ -96,6 +96,12 @@ const CODEX_MODEL = process.env.GM_CODEX_MODEL || ""; // "" = codex-home/config.
 const CODEX_EFFORT = process.env.GM_CODEX_EFFORT || "low";
 const CODEX_SERVICE_TIER = process.env.GM_CODEX_SERVICE_TIER || ""; // e.g. "priority" (fast mode)
 
+// Codex labels ignored project-local options as ERROR even though initialization
+// succeeds. Present that specific diagnostic as a warning; preserve other errors.
+function formatCodexDiagnostic(text) {
+  return text.replace(/\bERROR(?=\s+codex_app_server:\s+Ignored unsupported project-local config keys\b)/g, "WARN");
+}
+
 class CodexAppServer {
   constructor(log) {
     this.log = log || (() => {});
@@ -122,7 +128,7 @@ class CodexAppServer {
           if (line.trim()) this.#onLine(line);
         }
       });
-      proc.stderr.on("data", (d) => { const t = String(d).trim(); if (t) this.log(`codex app-server: ${t.slice(0, 200)}`); });
+      proc.stderr.on("data", (d) => { const t = formatCodexDiagnostic(String(d).trim()); if (t) this.log(`codex app-server: ${t.slice(0, 200)}`); });
       proc.on("error", (e) => { this.#dead(e); reject(e); });
       proc.on("exit", (code, sig) => this.#dead(new Error(`codex app-server exited (${code ?? sig})`)));
       this.request("initialize", { clientInfo: { name: "gm-bridge", version: "0.1.0" } })
